@@ -1,0 +1,336 @@
+name: Gerar APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Criar o projeto Android
+        run: |
+          mkdir -p www assets
+          cp index.html www/index.html
+          cat > package.json <<'EOF2'
+          {"name":"ultron-mobile","version":"1.0.0","private":true,"dependencies":{"@capacitor/core":"7.6.11","@capacitor/android":"7.6.11","@capacitor/cli":"7.6.11","@capacitor/screen-orientation":"^7.0.0","@capacitor-community/speech-recognition":"7.0.1","@capacitor-community/text-to-speech":"6.1.0"}}
+          EOF2
+          cat > capacitor.config.json <<'EOF2'
+          {"appId":"com.ultron.mobile","appName":"Ultron","webDir":"www","plugins":{"CapacitorHttp":{"enabled":true}}}
+          EOF2
+          npm install --no-audit --no-fund
+          npx cap add android
+
+      - name: Gerar os icones
+        run: |
+          command -v convert || sudo apt-get install -y imagemagick
+          cp icon.png assets/icon-only.png
+          convert icon.png -resize 676x676 -background none -gravity center -extent 1024x1024 assets/icon-foreground.png
+          convert -size 1024x1024 xc:'#05070b' assets/icon-background.png
+          npx --yes @capacitor/assets generate --android --iconBackgroundColor '#05070b' --iconBackgroundColorDark '#05070b'
+
+      - name: Permissoes de microfone
+        run: |
+          sed -i 's#</manifest>#<uses-permission android:name="android.permission.RECORD_AUDIO"/><queries><intent><action android:name="android.speech.RecognitionService"/></intent></queries></manifest>#' android/app/src/main/AndroidManifest.xml
+          sed -i 's/android:allowBackup="true"/android:allowBackup="false"/' android/app/src/main/AndroidManifest.xml
+          cat > android/app/src/main/java/com/ultron/mobile/MainActivity.java <<'EOF3'
+          package com.ultron.mobile;
+
+          import android.content.Intent;
+          import android.content.res.Configuration;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.view.Window;
+          import android.view.WindowManager;
+          import androidx.core.view.WindowCompat;
+          import androidx.core.view.WindowInsetsCompat;
+          import androidx.core.view.WindowInsetsControllerCompat;
+          import com.getcapacitor.BridgeActivity;
+
+          public class MainActivity extends BridgeActivity {
+            @Override
+            public void onCreate(Bundle savedInstanceState) {
+              registerPlugin(OverlayPlugin.class);
+              super.onCreate(savedInstanceState);
+              Window w = getWindow();
+              if (Build.VERSION.SDK_INT >= 28) {
+                WindowManager.LayoutParams lp = w.getAttributes();
+                lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+                w.setAttributes(lp);
+              }
+              applyBars();
+            }
+
+            @Override
+            protected void onResume() {
+              super.onResume();
+              OverlayService.setAppForeground(true);
+            }
+
+            @Override
+            protected void onPause() {
+              super.onPause();
+              OverlayService.setAppForeground(false);
+            }
+
+            @Override
+            protected void onNewIntent(Intent intent) {
+              super.onNewIntent(intent);
+              if (intent != null && intent.getBooleanExtra("listen", false) && getBridge() != null && getBridge().getWebView() != null) {
+                getBridge().getWebView().postDelayed(new Runnable() {
+                  @Override
+                  public void run() {
+                    getBridge().getWebView().evaluateJavascript("window.dispatchEvent(new Event('ultron-listen'))", null);
+                  }
+                }, 400);
+              }
+            }
+
+            @Override
+            public void onConfigurationChanged(Configuration newConfig) {
+              super.onConfigurationChanged(newConfig);
+              applyBars();
+            }
+
+            @Override
+            public void onWindowFocusChanged(boolean hasFocus) {
+              super.onWindowFocusChanged(hasFocus);
+              if (hasFocus) applyBars();
+            }
+
+            private void applyBars() {
+              WindowInsetsControllerCompat c = WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView());
+              if (c == null) return;
+              boolean land = getResources().getConfiguration().orientation == Configuration.ORIENTATION_LANDSCAPE;
+              if (land) {
+                c.setSystemBarsBehavior(WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                c.hide(WindowInsetsCompat.Type.systemBars());
+              } else {
+                c.show(WindowInsetsCompat.Type.systemBars());
+              }
+            }
+          }
+          EOF3
+          cat > android/app/src/main/java/com/ultron/mobile/OverlayService.java <<'EOF4'
+          package com.ultron.mobile;
+
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.PendingIntent;
+          import android.app.Service;
+          import android.content.Intent;
+          import android.content.pm.ServiceInfo;
+          import android.graphics.PixelFormat;
+          import android.graphics.drawable.GradientDrawable;
+          import android.os.Build;
+          import android.os.IBinder;
+          import android.util.DisplayMetrics;
+          import android.view.Gravity;
+          import android.view.MotionEvent;
+          import android.view.View;
+          import android.view.WindowManager;
+          import androidx.core.app.NotificationCompat;
+
+          public class OverlayService extends Service {
+            private static OverlayService inst;
+            private static boolean appFg = true;
+            private WindowManager wm;
+            private View bubble;
+            private WindowManager.LayoutParams lp;
+
+            public static boolean isRunning() { return inst != null; }
+
+            public static void setAppForeground(boolean fg) {
+              appFg = fg;
+              if (inst != null && inst.bubble != null) inst.bubble.setVisibility(fg ? View.GONE : View.VISIBLE);
+            }
+
+            @Override
+            public IBinder onBind(Intent intent) { return null; }
+
+            @Override
+            public int onStartCommand(Intent intent, int flags, int startId) {
+              if (intent != null && "STOP".equals(intent.getAction())) stopSelf();
+              return START_NOT_STICKY;
+            }
+
+            @Override
+            public void onCreate() {
+              super.onCreate();
+              inst = this;
+              NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+              if (Build.VERSION.SDK_INT >= 26) {
+                nm.createNotificationChannel(new NotificationChannel("ultron_overlay", "Bolha flutuante", NotificationManager.IMPORTANCE_LOW));
+              }
+              Intent stop = new Intent(this, OverlayService.class).setAction("STOP");
+              PendingIntent pi = PendingIntent.getService(this, 0, stop, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+              android.app.Notification n = new NotificationCompat.Builder(this, "ultron_overlay")
+                .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                .setContentTitle("Bolha ativa")
+                .setContentText("Toque em Fechar para desligar.")
+                .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Fechar", pi)
+                .setOngoing(true)
+                .build();
+              if (Build.VERSION.SDK_INT >= 34) startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+              else startForeground(1, n);
+              addBubble();
+            }
+
+            private int dp(int v) { return Math.round(v * getResources().getDisplayMetrics().density); }
+
+            private void addBubble() {
+              try {
+                wm = (WindowManager) getSystemService(WINDOW_SERVICE);
+                final int size = dp(58);
+                GradientDrawable g = new GradientDrawable();
+                g.setShape(GradientDrawable.OVAL);
+                g.setGradientType(GradientDrawable.RADIAL_GRADIENT);
+                g.setGradientRadius(size / 2f);
+                g.setColors(new int[]{0xFFFFFFFF, 0xFF35E0FF, 0x9935E0FF});
+                g.setStroke(dp(2), 0xCC35E0FF);
+                bubble = new View(this);
+                bubble.setBackground(g);
+                bubble.setAlpha(0.92f);
+                int type = Build.VERSION.SDK_INT >= 26 ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY : WindowManager.LayoutParams.TYPE_PHONE;
+                lp = new WindowManager.LayoutParams(size, size, type, WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS, PixelFormat.TRANSLUCENT);
+                lp.gravity = Gravity.TOP | Gravity.START;
+                lp.x = 0;
+                lp.y = dp(220);
+                bubble.setVisibility(appFg ? View.GONE : View.VISIBLE);
+                bubble.setOnTouchListener(new View.OnTouchListener() {
+                  float downX, downY;
+                  int startX, startY;
+                  boolean moved;
+                  @Override
+                  public boolean onTouch(View v, MotionEvent e) {
+                    switch (e.getAction()) {
+                      case MotionEvent.ACTION_DOWN:
+                        downX = e.getRawX(); downY = e.getRawY(); startX = lp.x; startY = lp.y; moved = false;
+                        return true;
+                      case MotionEvent.ACTION_MOVE:
+                        float mx = e.getRawX() - downX, my = e.getRawY() - downY;
+                        if (Math.abs(mx) > dp(6) || Math.abs(my) > dp(6)) moved = true;
+                        if (moved) { lp.x = startX + Math.round(mx); lp.y = startY + Math.round(my); wm.updateViewLayout(bubble, lp); }
+                        return true;
+                      case MotionEvent.ACTION_UP:
+                        if (moved) {
+                          DisplayMetrics m = getResources().getDisplayMetrics();
+                          lp.x = (lp.x + size / 2 < m.widthPixels / 2) ? 0 : m.widthPixels - size;
+                          wm.updateViewLayout(bubble, lp);
+                        } else {
+                          openApp();
+                        }
+                        return true;
+                    }
+                    return false;
+                  }
+                });
+                wm.addView(bubble, lp);
+              } catch (Exception ex) {
+                stopSelf();
+              }
+            }
+
+            private void openApp() {
+              Intent i = new Intent(this, MainActivity.class);
+              i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
+              i.putExtra("listen", true);
+              startActivity(i);
+            }
+
+            @Override
+            public void onDestroy() {
+              try { if (bubble != null && wm != null) wm.removeView(bubble); } catch (Exception ex) { }
+              bubble = null;
+              inst = null;
+              super.onDestroy();
+            }
+          }
+          EOF4
+          cat > android/app/src/main/java/com/ultron/mobile/OverlayPlugin.java <<'EOF5'
+          package com.ultron.mobile;
+
+          import android.content.Context;
+          import android.content.Intent;
+          import android.net.Uri;
+          import android.provider.Settings;
+          import androidx.core.content.ContextCompat;
+          import com.getcapacitor.JSObject;
+          import com.getcapacitor.Plugin;
+          import com.getcapacitor.PluginCall;
+          import com.getcapacitor.PluginMethod;
+          import com.getcapacitor.annotation.CapacitorPlugin;
+
+          @CapacitorPlugin(name = "Overlay")
+          public class OverlayPlugin extends Plugin {
+            @PluginMethod
+            public void canDraw(PluginCall call) {
+              JSObject r = new JSObject();
+              r.put("granted", Settings.canDrawOverlays(getContext()));
+              call.resolve(r);
+            }
+
+            @PluginMethod
+            public void running(PluginCall call) {
+              JSObject r = new JSObject();
+              r.put("running", OverlayService.isRunning());
+              call.resolve(r);
+            }
+
+            @PluginMethod
+            public void requestPermission(PluginCall call) {
+              Intent i = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getContext().getPackageName()));
+              i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+              getContext().startActivity(i);
+              call.resolve();
+            }
+
+            @PluginMethod
+            public void start(PluginCall call) {
+              Context c = getContext();
+              if (!Settings.canDrawOverlays(c)) { call.reject("permission"); return; }
+              ContextCompat.startForegroundService(c, new Intent(c, OverlayService.class));
+              call.resolve();
+            }
+
+            @PluginMethod
+            public void stop(PluginCall call) {
+              Context c = getContext();
+              c.stopService(new Intent(c, OverlayService.class));
+              call.resolve();
+            }
+          }
+          EOF5
+          python3 - <<'PY2'
+          import re
+          p="android/app/src/main/AndroidManifest.xml"
+          s=open(p).read()
+          perm='<uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/><uses-permission android:name="android.permission.FOREGROUND_SERVICE"/><uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"/><uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>'
+          svc='<service android:name=".OverlayService" android:exported="false" android:foregroundServiceType="specialUse"><property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="floating_assistant_bubble"/></service>'
+          s=s.replace("</application>",svc+"</application>").replace("</manifest>",perm+"</manifest>")
+          open(p,"w").write(s)
+          PY2
+          npx cap sync android
+
+      - name: Compilar
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ultron-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
